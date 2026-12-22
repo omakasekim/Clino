@@ -68,6 +68,11 @@ python3 .github/scripts/repo_guard.py . --strict
 go test -v -race ./...
 ```
 
+## 0.2.1 변경 사항
+
+- `CLINO-001` 오탐 수정: `uintptr` 변수의 주소(`unsafe.Pointer(&u)`, syscall 래퍼에서 흔함)와 정수 값에서 나온 오프셋(`offset := uintptr(i) * size; unsafe.Pointer(uintptr(p) + offset)`)은 더 이상 보고하지 않습니다. Go 표준 라이브러리 기준 `CLINO-001` 189건 중 97건이 사라졌고 새로 생긴 항목은 없습니다. `u := uintptr(unsafe.Pointer(p)); unsafe.Pointer(u)` 같은 실제 왕복 변환은 계속 보고합니다.
+- CI가 지원되는 두 Go 릴리스에서 테스트하고 `govulncheck`를 실행합니다.
+
 ## 0.2.0 변경 사항
 
 - 심각도, CWE, 설명, 해결 방법이 포함된 8개 규칙(`CLINO-001`~`CLINO-008`), `-list-rules`로 확인

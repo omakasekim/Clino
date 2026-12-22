@@ -14,7 +14,7 @@ import (
 	"github.com/omakasekim/Clino/pkg/report"
 )
 
-const Version = "0.2.0"
+const Version = "0.2.1"
 
 const (
 	ExitOK        = 0

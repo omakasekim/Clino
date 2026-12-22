@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-22
+
+### Fixed
+- `CLINO-001` false positives: identifiers under `&` were treated as uintptr values, so `unsafe.Pointer(&u)` and `uintptr(unsafe.Pointer(&u))` for a `uintptr` variable `u` were reported, and `uintptr(i)` of a plain integer tainted offsets such as `offset := uintptr(i) * size` used in the valid `unsafe.Pointer(uintptr(p) + offset)` pattern. Integer-typed variables, literals, `len`/`cap`, `unsafe.Sizeof`/`Offsetof`/`Alignof` and integer conversions of integer operands are now recognised as non-pointer integers. On the Go 1.27 standard library `CLINO-001` findings drop from 189 to 92 with no new findings; laundering a pointer through `int(uintptr(...))` is still reported.
+- README performance section replaced the unmeasured "< 8 MB RSS" claim with measured numbers, and the build prerequisite now matches `go.mod` (Go 1.23+).
+
+### Changed
+- CI runs the test suite on Go `oldstable` and `stable` (was the end-of-life Go 1.23 only) and adds a `govulncheck` step.
+
+### Tests
+- Added `uintptr_precision_test.go`: four false-positive guards taken from standard library patterns and four checks that real round trips stay flagged.
+
 ## [0.2.0] - 2026-11-20
 
 ### Added

@@ -77,6 +77,7 @@ type funcScope struct {
 	cgoHandleVars       map[string]*handleState
 	localVars           map[string]bool
 	funcVars            map[string]bool
+	intVars             map[string]bool
 }
 
 func newFuncScope(parent *funcScope, name string) *funcScope {
@@ -99,6 +100,7 @@ func newFuncScope(parent *funcScope, name string) *funcScope {
 		cgoHandleVars:       make(map[string]*handleState),
 		localVars:           make(map[string]bool),
 		funcVars:            make(map[string]bool),
+		intVars:             make(map[string]bool),
 	}
 }
 
@@ -114,6 +116,16 @@ func (s *funcScope) lookupTaintedUintptr(name string) (string, bool) {
 func (s *funcScope) isAnyUintptr(name string) bool {
 	for cur := s; cur != nil; cur = cur.parent {
 		if cur.anyUintptr[name] {
+			return true
+		}
+	}
+	return false
+}
+
+// isIntVar reports whether name was declared with a non-uintptr integer type.
+func (s *funcScope) isIntVar(name string) bool {
+	for cur := s; cur != nil; cur = cur.parent {
+		if cur.intVars[name] {
 			return true
 		}
 	}
@@ -550,6 +562,9 @@ func (fc *fileContext) recordVarType(s *funcScope, name string, typ ast.Expr, is
 		switch t.Name {
 		case "uintptr":
 			s.anyUintptr[name] = true
+		case "int", "int8", "int16", "int32", "int64",
+			"uint", "uint8", "uint16", "uint32", "uint64", "byte", "rune":
+			s.intVars[name] = true
 		case "string":
 			s.stringVars[name] = true
 			s.containsGoPtrs[name] = true
@@ -1860,7 +1875,8 @@ func (fc *fileContext) exprTaintedUintptrReason(s *funcScope, expr ast.Expr) (st
 	switch e := expr.(type) {
 	case *ast.CallExpr:
 		if fc.isUintptrCall(e) && len(e.Args) == 1 {
-			if _, isConst := evalConstInt(e.Args[0]); !isConst {
+			// uintptr(i) of a plain integer is an offset, not a pointer address.
+			if _, isConst := evalConstInt(e.Args[0]); !isConst && !fc.isIntegerExpr(s, e.Args[0]) {
 				return "uintptr conversion", true
 			}
 		}
@@ -1901,10 +1917,51 @@ func (fc *fileContext) exprTaintedUintptrReason(s *funcScope, expr ast.Expr) (st
 	return "", false
 }
 
+// isIntegerExpr reports whether expr is syntactically known to be a non-pointer integer:
+// integer literals, len/cap, unsafe.Sizeof/Offsetof/Alignof, non-uintptr integer conversions of
+// integer operands, variables declared with such a type, and arithmetic over those.
+func (fc *fileContext) isIntegerExpr(s *funcScope, expr ast.Expr) bool {
+	expr = unwrapParen(expr)
+	switch e := expr.(type) {
+	case *ast.BasicLit:
+		return e.Kind == token.INT
+	case *ast.Ident:
+		return s.isIntVar(e.Name)
+	case *ast.BinaryExpr:
+		return fc.isIntegerExpr(s, e.X) && fc.isIntegerExpr(s, e.Y)
+	case *ast.UnaryExpr:
+		return e.Op != token.AND && fc.isIntegerExpr(s, e.X)
+	case *ast.CallExpr:
+		switch fn := unwrapParen(e.Fun).(type) {
+		case *ast.Ident:
+			switch fn.Name {
+			case "len", "cap":
+				return true
+			case "int", "int8", "int16", "int32", "int64",
+				"uint", "uint8", "uint16", "uint32", "uint64", "byte", "rune":
+				// int(uintptr(p)) still carries an address; only trust integer operands.
+				return len(e.Args) == 1 && fc.isIntegerExpr(s, e.Args[0])
+			}
+		case *ast.SelectorExpr:
+			if fc.isUnsafeFunc(e, "Sizeof") || fc.isUnsafeFunc(e, "Offsetof") || fc.isUnsafeFunc(e, "Alignof") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isAddressOf reports whether n is an &x expression. The address of a uintptr variable is a
+// real pointer (*uintptr), so identifiers under & must not count as uintptr values.
+func isAddressOf(n ast.Node) bool {
+	u, ok := n.(*ast.UnaryExpr)
+	return ok && u.Op == token.AND
+}
+
 func (fc *fileContext) findTaintedUintptrInExpr(s *funcScope, expr ast.Expr) (string, string) {
 	var foundName, foundReason string
 	ast.Inspect(expr, func(n ast.Node) bool {
-		if foundName != "" {
+		if foundName != "" || isAddressOf(n) {
 			return false
 		}
 		ident, ok := n.(*ast.Ident)
@@ -1924,7 +1981,7 @@ func (fc *fileContext) findTaintedUintptrInExpr(s *funcScope, expr ast.Expr) (st
 func (fc *fileContext) findAnyUintptrIdentInExpr(s *funcScope, expr ast.Expr) string {
 	var found string
 	ast.Inspect(expr, func(n ast.Node) bool {
-		if found != "" {
+		if found != "" || isAddressOf(n) {
 			return false
 		}
 		ident, ok := n.(*ast.Ident)

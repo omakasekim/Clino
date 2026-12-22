@@ -50,7 +50,7 @@ Clino supports two operational modes for local development and CI pipelines:
 ## Quickstart
 
 ### Build Binary
-Compile using Go 1.22+:
+Compile using Go 1.23+:
 ```bash
 go build -o bin/clino ./cmd/clino
 ```
@@ -92,9 +92,16 @@ Suppressed findings are counted in the report summary so they stay visible in re
 
 ## Performance & Speed
 
-- **Scan Speed**: > 300,000 lines of Go code per second.
+Measured on the Go 1.27 standard library source (`$GOROOT/src`: 5,885 files, 2.4 million lines) on an Apple silicon Mac:
+
+- **Scan Speed**: about 4.5 million lines per second with the default worker count (0.53 s wall time), about 1.4 million lines per second with `--workers 1` (1.7 s).
+- **Memory Footprint**: peak RSS about 12 MB on a small repository such as this one, about 70 MB with `--workers 1` and about 200 MB with the default worker count on the full standard library.
 - **Zero Dependencies**: Pure Go standard library compiler toolchain (`go/parser`, `go/ast`).
-- **Memory Footprint**: < 8 MB RSS during AST traversal.
+
+## 0.2.1
+
+- `CLINO-001` no longer flags valid code that only looks like a uintptr round trip: taking the address of a `uintptr` variable (`unsafe.Pointer(&u)`, common in syscall wrappers) and adding an integer offset derived from an integer value (`offset := uintptr(i) * size; unsafe.Pointer(uintptr(p) + offset)`). On the Go standard library this removes 97 of 189 `CLINO-001` findings and adds none; real round trips such as `u := uintptr(unsafe.Pointer(p)); unsafe.Pointer(u)` are still reported.
+- CI tests on the two supported Go releases and runs `govulncheck`.
 
 ## License
 
