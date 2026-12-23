@@ -2,6 +2,7 @@ package analyzer
 
 import (
 	"fmt"
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"os"
@@ -73,6 +74,8 @@ type AuditReport struct {
 	Mode       Mode         `json:"mode"`
 	Violations []Violation  `json:"violations"`
 	Summary    AuditSummary `json:"summary"`
+	// Failures lists files that could not be read or parsed. The report covers the others.
+	Failures []string `json:"failures,omitempty"`
 }
 
 // Auditor performs concurrency-safe AST analysis for Go unsafe.Pointer and CGo hazards.
@@ -210,17 +213,31 @@ func (a *Auditor) AuditDirectory(root string) ([]Violation, error) {
 }
 
 // AuditDirectoryReport recursively walks a directory, audits all .go files concurrently,
-// and returns a deterministic AuditReport.
+// and returns a deterministic AuditReport. If some files cannot be read or parsed it
+// returns both an error and the report on the remaining files.
 func (a *Auditor) AuditDirectoryReport(root string) (*AuditReport, error) {
 	start := time.Now()
 
+	// Walk does not follow a root that is a symbolic link, which would look like
+	// a directory without Go files.
+	walkRoot := root
+	info, err := os.Stat(root)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		if li, err := os.Lstat(root); err == nil && li.Mode()&os.ModeSymlink != 0 {
+			walkRoot = root + string(filepath.Separator)
+		}
+	}
+
 	var files []string
-	err := filepath.Walk(root, func(path string, info os.FileInfo, walkErr error) error {
+	err = filepath.Walk(walkRoot, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
 		if info.IsDir() {
-			if path != root {
+			if path != walkRoot {
 				name := info.Name()
 				if strings.HasPrefix(name, ".") || name == "vendor" || name == "testdata" {
 					return filepath.SkipDir
@@ -231,8 +248,14 @@ func (a *Auditor) AuditDirectoryReport(root string) (*AuditReport, error) {
 			}
 			return nil
 		}
-		if !strings.HasSuffix(path, ".go") {
+		// Like the go command, skip dot files; editors keep dangling lock links there.
+		if !strings.HasSuffix(path, ".go") || strings.HasPrefix(info.Name(), ".") {
 			return nil
+		}
+		if !info.Mode().IsRegular() {
+			if target, err := os.Stat(path); err == nil && !target.Mode().IsRegular() {
+				return nil // a pipe or device would block
+			}
 		}
 		if a.isExcludedPath(root, path, info.Name()) {
 			return nil
@@ -246,64 +269,44 @@ func (a *Auditor) AuditDirectoryReport(root string) (*AuditReport, error) {
 
 	sort.Strings(files)
 
-	type fileResult struct {
-		violations []Violation
-		suppressed int
-		lines      int
-		err        error
+	// The files of a directory are audited together, so that types declared in
+	// one file are known in the others.
+	var groups [][]int
+	for i := range files {
+		if i > 0 && filepath.Dir(files[i]) == filepath.Dir(files[groups[len(groups)-1][0]]) {
+			groups[len(groups)-1] = append(groups[len(groups)-1], i)
+		} else {
+			groups = append(groups, []int{i})
+		}
 	}
 
 	results := make([]fileResult, len(files))
-	workerCount := a.workers
-	if workerCount > len(files) {
-		workerCount = len(files)
+	jobs := make(chan []int, len(groups))
+	for _, g := range groups {
+		jobs <- g
 	}
+	close(jobs)
 
-	if workerCount <= 1 {
-		for i, path := range files {
-			src, readErr := os.ReadFile(path)
-			if readErr != nil {
-				return nil, fmt.Errorf("read %s: %w", path, readErr)
+	var wg sync.WaitGroup
+	for w := 0; w < min(a.workers, len(groups)); w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for group := range jobs {
+				a.auditPackageFiles(files, group, results)
 			}
-			v, sup, lineCount, auditErr := a.auditSourceInternal(path, src)
-			if auditErr != nil {
-				return nil, auditErr
-			}
-			results[i] = fileResult{violations: v, suppressed: sup, lines: lineCount}
-		}
-	} else {
-		jobs := make(chan int, len(files))
-		for i := range files {
-			jobs <- i
-		}
-		close(jobs)
-
-		var wg sync.WaitGroup
-		wg.Add(workerCount)
-		for w := 0; w < workerCount; w++ {
-			go func() {
-				defer wg.Done()
-				for idx := range jobs {
-					path := files[idx]
-					src, readErr := os.ReadFile(path)
-					if readErr != nil {
-						results[idx] = fileResult{err: fmt.Errorf("read %s: %w", path, readErr)}
-						continue
-					}
-					v, sup, lineCount, auditErr := a.auditSourceInternal(path, src)
-					results[idx] = fileResult{violations: v, suppressed: sup, lines: lineCount, err: auditErr}
-				}
-			}()
-		}
-		wg.Wait()
+		}()
 	}
+	wg.Wait()
 
 	allViolations := make([]Violation, 0)
 	totalSuppressed := 0
 	totalLines := 0
+	var failures []string
 	for _, res := range results {
 		if res.err != nil {
-			return nil, res.err
+			failures = append(failures, res.err.Error())
+			continue
 		}
 		allViolations = append(allViolations, res.violations...)
 		totalSuppressed += res.suppressed
@@ -311,7 +314,65 @@ func (a *Auditor) AuditDirectoryReport(root string) (*AuditReport, error) {
 	}
 
 	sortViolations(allViolations)
-	return buildReport(root, a.mode, allViolations, len(files), totalLines, totalSuppressed, time.Since(start)), nil
+	rep := buildReport(root, a.mode, allViolations, len(files)-len(failures), totalLines, totalSuppressed, time.Since(start))
+	if len(failures) > 0 {
+		rep.Failures = failures
+		return rep, fmt.Errorf("%d of %d files could not be audited: %s", len(failures), len(files), strings.Join(failures, "; "))
+	}
+	return rep, nil
+}
+
+type fileResult struct {
+	violations []Violation
+	suppressed int
+	lines      int
+	err        error
+}
+
+// auditPackageFiles audits the files with the given indices, all of one directory.
+func (a *Auditor) auditPackageFiles(files []string, group []int, results []fileResult) {
+	type parsed struct {
+		fset *token.FileSet
+		node *ast.File
+		src  []byte
+	}
+	parsedFiles := make([]parsed, len(group))
+	types := make(map[string]*packageTypes) // by package name: a directory may hold p and p_test
+	for i, idx := range group {
+		src, err := os.ReadFile(files[idx])
+		if err != nil {
+			results[idx].err = fmt.Errorf("read %s: %w", files[idx], err)
+			continue
+		}
+		fset := token.NewFileSet()
+		node, err := parseSource(fset, files[idx], src)
+		if err != nil {
+			results[idx].err = err
+			continue
+		}
+		parsedFiles[i] = parsed{fset, node, src}
+		pt := types[node.Name.Name]
+		if pt == nil {
+			pt = newPackageTypes()
+			types[node.Name.Name] = pt
+		}
+		pt.add(node)
+	}
+	for i, idx := range group {
+		if f := parsedFiles[i]; f.node != nil {
+			r := &results[idx]
+			r.violations, r.suppressed, r.lines = a.inspectParsed(f.fset, files[idx], f.node, f.src, types[f.node.Name.Name])
+			parsedFiles[i] = parsed{} // the syntax tree can be freed
+		}
+	}
+}
+
+func parseSource(fset *token.FileSet, filename string, src []byte) (*ast.File, error) {
+	node, err := parser.ParseFile(fset, filename, src, parser.ParseComments|parser.SkipObjectResolution)
+	if err != nil {
+		return nil, fmt.Errorf("parse error in %s: %w", filename, err)
+	}
+	return node, nil
 }
 
 func (a *Auditor) isExcludedPath(root, path, base string) bool {
@@ -345,21 +406,31 @@ func (a *Auditor) isExcludedPath(root, path, base string) bool {
 
 func (a *Auditor) auditSourceInternal(filename string, src []byte) ([]Violation, int, int, error) {
 	fset := token.NewFileSet()
-	node, err := parser.ParseFile(fset, filename, src, parser.ParseComments)
+	node, err := parseSource(fset, filename, src)
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("parse error in %s: %w", filename, err)
+		return nil, 0, 0, err
 	}
+	violations, suppressed, lines := a.inspectParsed(fset, filename, node, src, nil)
+	return violations, suppressed, lines, nil
+}
 
+func (a *Auditor) inspectParsed(fset *token.FileSet, filename string, node *ast.File, src []byte, pkg *packageTypes) ([]Violation, int, int) {
 	lines := strings.Split(string(src), "\n")
-	rawViolations, suppressed := inspectFile(fset, filename, node, lines)
+	found, suppressed := inspectFile(fset, filename, node, lines, pkg)
 
-	filtered := make([]Violation, 0, len(rawViolations))
-	for _, v := range rawViolations {
+	filtered := make([]Violation, 0, len(found))
+	for _, v := range found {
 		if a.allowsViolation(v) {
 			filtered = append(filtered, v)
 		}
 	}
-	return filtered, suppressed, len(lines), nil
+	hidden := 0
+	for _, v := range suppressed {
+		if a.allowsViolation(v) {
+			hidden++
+		}
+	}
+	return filtered, hidden, len(lines)
 }
 
 func sortViolations(violations []Violation) {

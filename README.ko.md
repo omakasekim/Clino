@@ -4,7 +4,7 @@
 
 Clino는 Go 표준 컴파일러 툴체인(`go/ast`, `go/parser`, `go/token`)만을 기반으로 구축된 제로 의존성 정적 분석 도구입니다. 네이티브 C-ABI, FFI, WebAssembly 경계를 넘나드는 메모리 수명주기 불변식을 추적하고 포인터 탈출을 감지합니다.
 
-표준 린터가 감지하지 못하는 미묘한 정의되지 않은 동작(Undefined Behavior) 패턴을 정확히 검출합니다:
+다음과 같은 정의되지 않은 동작(Undefined Behavior) 패턴을 검출합니다:
 1. 중간 `uintptr` 변수를 선언한 후 다시 `unsafe.Pointer`로 역변환하는 패턴 (GC 이동/해제 위험).
 2. Go 런타임이 관리하는 내부 중첩 포인터를 가진 구조체를 `C.func()` CGo 함수로 전달하는 패턴.
 3. 지원 중단된 `reflect.SliceHeader` 또는 `reflect.StringHeader`를 사용한 슬라이스/문자열 변조 패턴.
@@ -22,18 +22,19 @@ u := uintptr(ptr)
 p := unsafe.Pointer(u + offset)
 ```
 
-Clino는 AST 할당 노드와 변수 바인딩을 분석하여, 모든 `uintptr` 포인터 산술이 단일 표현식(`unsafe.Pointer(uintptr(p) + offset)`) 내에서 원자적으로 평가되는지 검증합니다. 포인터가 연산 도중 GC 루트에서 누락되는 것을 원천 차단합니다.
+Clino는 AST 할당 노드와 변수 바인딩을 분석하여, 모든 `uintptr` 포인터 산술이 단일 표현식(`unsafe.Pointer(uintptr(p) + offset)`) 내에서 원자적으로 평가되는지 검증합니다. 타입 검사 없이 구문만 분석하며, 타입과 함수는 감사 중인 패키지 안에서만 찾습니다(`--file`은 해당 파일만). 따라서 깨끗한 결과가 증명은 아니며, 오탐이 있을 수 있습니다.
 
 ## 듀얼 운영 프로시저
 
 ### 1. Fast 모드 (`--mode fast`)
 - 전체 코드베이스 대상의 초고속 문법 AST 검사.
-- 50개 이상의 소스 파일도 500 마이크로초(µs) 미만에 분석 완료.
+- `net/http`(157개 파일, 99,000줄)를 부하가 큰 Apple M4에서 약 60ms에 분석.
 - Git pre-commit 훅 및 IDE 저장 시 실시간 피드백에 적합하며, 경고만 출력하고 프로세스를 종료하지 않습니다.
 
 ### 2. Strict 모드 (`--mode strict`)
 - 프로덕션 릴리스 및 CI 빌드 게이트키퍼.
-- 메모리 위험 패턴(`CLINO-001`, `CLINO-002`) 발견 시 즉시 에러를 발생시키며 0이 아닌 종료 코드(`exit 1`)로 PR 머지를 차단합니다.
+- Fast 모드와 같은 규칙을 실행하며, 심각도 ERROR 항목이 하나라도 있으면 종료 코드 1로 실패합니다.
+- 읽거나 파싱할 수 없는 파일이 있으면 나머지 파일의 결과를 `INCOMPLETE`로 출력하고 종료 코드 2를 반환합니다.
 
 ## 탐지 규칙 매트릭스
 
@@ -41,7 +42,12 @@ Clino는 AST 할당 노드와 변수 바인딩을 분석하여, 모든 `uintptr`
 |---|---|---|
 | `CLINO-001` | 치명적(FATAL) | 중간 `uintptr` 변수 저장 후 `unsafe.Pointer` 역변환 (GC 세그폴트 위험) |
 | `CLINO-002` | 치명적(FATAL) | Go 관리 내부 포인터가 포함된 구조체를 CGo 함수 매개변수로 전달 |
-| `CLINO-003` | 경고(WARN) | 지원 중단된 `reflect.SliceHeader` / `reflect.StringHeader` 사용 |
+| `CLINO-003` | 경고(WARN) | 지원 중단된 `reflect.SliceHeader` 사용 |
+| `CLINO-004` | 치명적(FATAL) | 고정되지 않은 Go 포인터를 보관하는 C 함수나 C 메모리에 전달 |
+| `CLINO-005` | 경고(WARN) | 지원 중단된 `reflect.StringHeader` 사용 |
+| `CLINO-006` | 치명적(FATAL) | 슬라이스/문자열 헤더의 직접 재해석 |
+| `CLINO-007` | 치명적(FATAL) | 음수 오프셋과 길이, 정수로 만든 포인터, 과대 가짜 배열 |
+| `CLINO-008` | 치명적(FATAL) | `Unpin` 누락, `cgo.Handle` 누수, C로 넘긴 Go 클로저나 `uintptr` 포인터 |
 
 ## 설치 및 빌드
 

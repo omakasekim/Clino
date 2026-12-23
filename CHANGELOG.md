@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- Variables are now told apart by scope. A name that was a `uintptr` once was treated as one everywhere in the
+  function, also after `:=` in another block, as a range variable, a closure parameter or a field of that name.
+  A handle or pinner leaked in an inner block could be hidden by a later one of the same name.
+- `CLINO-001` missed copies of `uintptr` parameters (`end := base + n`) and package variables declared below their use,
+  and reported offsets from `n := len(x)` or a loop index, index expressions, and functions that return a pointer.
+  On the Go 1.27 standard library 7 findings go and 12 come.
+- `CLINO-002` did not know types declared in other files of the package.
+- `CLINO-008` reported `cgo.Handle` variables that never held a handle, and handles stored in a struct literal or a
+  package variable or sent on a channel. Its message varied between runs when a line had several.
+- `// clino:ignore` with a misspelt rule suppressed every rule, and so did any comment that mentioned the directive.
+  A reason that goes on over more comment lines now works.
+- `//line` directives moved findings to lines that do not exist and broke suppression.
+- `--dir` on a symbolic link audited nothing and reported CLEAN.
+- One file that could not be read or parsed discarded the whole report. The other files are now reported, the result is
+  `INCOMPLETE`, and the exit code is still 2. Dot files such as editor lock links are skipped.
+- SARIF paths were relative to `--dir` instead of the repository, and spaces and `%` were not encoded.
+- Control characters in audited source reached the terminal through the text report.
+- `--output` replaces the file only after the whole report was written.
+- `--dir`, `--file` and a positional path together, and broken `--exclude` patterns, were ignored in silence.
+
+### Added
+- A warning when there are no Go files to audit, tests for the command line, and `FuzzAuditSource`.
+
+### Changed
+- README: the matrix lists all eight rules, the claim of "< 500 microseconds on 50+ files" is replaced by a
+  measurement, and the limits of an audit without type checking are stated.
+
 ## [0.2.1] - 2026-12-22
 
 ### Fixed

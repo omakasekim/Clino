@@ -4,9 +4,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
+	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/omakasekim/Clino/pkg/analyzer"
 )
@@ -77,13 +81,16 @@ func ShouldFail(rep *analyzer.AuditReport, failOn string) bool {
 	}
 }
 
-// StatusLabel returns CLEAN, FAIL, or PASS for an audit report and failure policy.
+// StatusLabel returns CLEAN, FAIL, PASS, or INCOMPLETE (some files could not be audited) for an audit report and failure policy.
 func StatusLabel(rep *analyzer.AuditReport, failOn string) string {
-	if rep == nil || rep.Summary.TotalViolations == 0 {
-		return "CLEAN"
-	}
 	if ShouldFail(rep, failOn) {
 		return "FAIL"
+	}
+	if rep != nil && len(rep.Failures) > 0 {
+		return "INCOMPLETE"
+	}
+	if rep == nil || rep.Summary.TotalViolations == 0 {
+		return "CLEAN"
 	}
 	return "PASS"
 }
@@ -113,7 +120,7 @@ func WriteText(w io.Writer, rep *analyzer.AuditReport, opts RenderOptions) error
 		version = "dev"
 	}
 
-	if _, err := fmt.Fprintf(w, "Clino Memory & FFI Auditor v%s [Mode: %s | Target: %s]\n", version, rep.Mode, rep.Target); err != nil {
+	if _, err := fmt.Fprintf(w, "Clino Memory & FFI Auditor v%s [Mode: %s | Target: %s]\n", version, rep.Mode, printable(rep.Target)); err != nil {
 		return err
 	}
 	if _, err := fmt.Fprintln(w, "Auditing Go source files for unsafe.Pointer violations and CGo memory escapes..."); err != nil {
@@ -121,7 +128,7 @@ func WriteText(w io.Writer, rep *analyzer.AuditReport, opts RenderOptions) error
 	}
 
 	for _, v := range rep.Violations {
-		if _, err := fmt.Fprintln(w, v.String()); err != nil {
+		if _, err := fmt.Fprintln(w, printable(v.String())); err != nil {
 			return err
 		}
 		if v.Remediation != "" {
@@ -170,12 +177,33 @@ func WriteText(w io.Writer, rep *analyzer.AuditReport, opts RenderOptions) error
 	switch status {
 	case "CLEAN":
 		_, err = fmt.Fprintln(w, "Result:          CLEAN (Zero memory safety or CGo escape violations)")
+	case "INCOMPLETE":
+		for _, f := range rep.Failures {
+			if _, err := fmt.Fprintf(w, "Not audited:     %s\n", printable(f)); err != nil {
+				return err
+			}
+		}
+		_, err = fmt.Fprintf(w, "Result:          INCOMPLETE (%d files could not be audited)\n", len(rep.Failures))
 	case "FAIL":
 		_, err = fmt.Fprintf(w, "Result:          FAIL (Policy fail-on=%s triggered)\n", failOn)
 	default:
 		_, err = fmt.Fprintf(w, "Result:          PASS (Findings observed, below fail-on=%s threshold)\n", failOn)
 	}
 	return err
+}
+
+// printable escapes control characters, so that audited source text and file
+// names cannot send escape sequences to the terminal. Tabs and newlines stay.
+func printable(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r == '\n' || r == '\t' || unicode.IsPrint(r) {
+			b.WriteRune(r)
+		} else {
+			b.WriteString(strings.Trim(strconv.QuoteRune(r), "'"))
+		}
+	}
+	return b.String()
 }
 
 type jsonTool struct {
@@ -193,6 +221,7 @@ type jsonDocument struct {
 	Status        string                `json:"status"`
 	Summary       analyzer.AuditSummary `json:"summary"`
 	Violations    []analyzer.Violation  `json:"violations"`
+	Failures      []string              `json:"failures,omitempty"`
 }
 
 // WriteJSON renders a machine-readable JSON audit report.
@@ -228,6 +257,7 @@ func WriteJSON(w io.Writer, rep *analyzer.AuditReport, opts RenderOptions) error
 		Status:     StatusLabel(rep, failOn),
 		Summary:    summary,
 		Violations: violations,
+		Failures:   rep.Failures,
 	}
 
 	enc := json.NewEncoder(w)
@@ -416,7 +446,7 @@ func WriteSARIF(w io.Writer, rep *analyzer.AuditReport, opts RenderOptions) erro
 					},
 				},
 				Invocations: []sarifInvocation{
-					{ExecutionSuccessful: true},
+					{ExecutionSuccessful: len(rep.Failures) == 0},
 				},
 				Results: results,
 			},
@@ -441,11 +471,23 @@ func sarifLevel(sev string) string {
 }
 
 func normalizeSARIFURI(file, target string) string {
-	if target != "" && target != file {
-		if rel, err := filepath.Rel(target, file); err == nil && !strings.HasPrefix(rel, "..") {
-			return filepath.ToSlash(rel)
+	// Code scanning resolves the URI from the root of the repository, where Clino
+	// is normally started, so the path is given relative to the working folder.
+	path := filepath.Clean(file)
+	if filepath.IsAbs(path) {
+		bases := []string{target}
+		if wd, err := os.Getwd(); err == nil {
+			bases = []string{wd, target}
+		}
+		for _, base := range bases {
+			if base == "" || base == file {
+				continue
+			}
+			if rel, err := filepath.Rel(base, path); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				path = rel
+				break
+			}
 		}
 	}
-	cleaned := filepath.ToSlash(filepath.Clean(file))
-	return strings.TrimPrefix(cleaned, "./")
+	return (&url.URL{Path: filepath.ToSlash(path)}).EscapedPath()
 }

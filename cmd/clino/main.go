@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/omakasekim/Clino/pkg/analyzer"
@@ -108,6 +109,22 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "Error: expected at most 1 positional target path, got %d\n", len(posArgs))
 		return ExitError
 	}
+	targets := len(posArgs)
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "dir" || f.Name == "file" {
+			targets++
+		}
+	})
+	if targets > 1 {
+		fmt.Fprintf(stderr, "Error: use only one of --dir, --file and a positional target path\n")
+		return ExitError
+	}
+	for _, pattern := range excludePaths {
+		if _, err := filepath.Match(pattern, ""); err != nil {
+			fmt.Fprintf(stderr, "Error: --exclude pattern %q: %v\n", pattern, err)
+			return ExitError
+		}
+	}
 
 	auditor := analyzer.NewWithOptions(analyzer.Options{
 		Mode:         mode,
@@ -138,7 +155,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	if err != nil {
 		fmt.Fprintf(stderr, "Audit error: %v\n", err)
-		return ExitError
+		if rep == nil {
+			return ExitError
+		}
+	} else if rep.Summary.FilesScanned == 0 {
+		fmt.Fprintf(stderr, "Warning: no Go files to audit in %s\n", rep.Target)
 	}
 
 	var buf bytes.Buffer
@@ -152,7 +173,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if *outputPath != "" {
-		if err := os.WriteFile(*outputPath, buf.Bytes(), 0o644); err != nil {
+		if err := writeFileAtomic(*outputPath, buf.Bytes()); err != nil {
 			fmt.Fprintf(stderr, "Write error (%s): %v\n", *outputPath, err)
 			return ExitError
 		}
@@ -163,10 +184,50 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	if len(rep.Failures) > 0 {
+		return ExitError
+	}
 	if report.ShouldFail(rep, failOn) {
 		return ExitViolation
 	}
 	return ExitOK
+}
+
+// writeFileAtomic replaces a file through a temporary one in the same folder, so
+// that a failed write leaves the old report as it was. Pipes and devices are
+// written directly.
+func writeFileAtomic(path string, data []byte) error {
+	mode := os.FileMode(0o644)
+	if fi, err := os.Stat(path); err == nil {
+		if !fi.Mode().IsRegular() {
+			return os.WriteFile(path, data, mode)
+		}
+		mode = fi.Mode().Perm()
+	}
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		path = real
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Chmod(mode)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(f.Name(), path)
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+	}
+	return err
 }
 
 func parseMode(s string) (analyzer.Mode, error) {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -31,7 +32,8 @@ type fileContext struct {
 	emitted             map[dedupKey]bool
 	handledReflectNodes map[ast.Node]bool
 	violations          []Violation
-	suppressed          int
+	suppressed          []Violation
+	pkg                 *packageTypes // types declared in any file of the package
 }
 
 type sliceHeaderInfo struct {
@@ -53,6 +55,7 @@ type pinnerState struct {
 
 type handleState struct {
 	name      string
+	created   bool // NewHandle was called; a declared variable alone holds no handle
 	createPos token.Pos
 	deleted   bool
 	escaped   bool
@@ -75,7 +78,8 @@ type funcScope struct {
 	sliceHeaderPtrVars  map[string]bool
 	pinnerVars          map[string]*pinnerState
 	cgoHandleVars       map[string]*handleState
-	localVars           map[string]bool
+	frames              []map[string]string // block scopes, innermost last: name -> key in the maps above
+	declared            map[string]int      // how many variables of a name this function declared so far
 	funcVars            map[string]bool
 	intVars             map[string]bool
 }
@@ -98,155 +102,138 @@ func newFuncScope(parent *funcScope, name string) *funcScope {
 		sliceHeaderPtrVars:  make(map[string]bool),
 		pinnerVars:          make(map[string]*pinnerState),
 		cgoHandleVars:       make(map[string]*handleState),
-		localVars:           make(map[string]bool),
+		frames:              make([]map[string]string, 1),
+		declared:            make(map[string]int),
 		funcVars:            make(map[string]bool),
 		intVars:             make(map[string]bool),
 	}
 }
 
-func (s *funcScope) lookupTaintedUintptr(name string) (string, bool) {
-	for cur := s; cur != nil; cur = cur.parent {
-		if reason, ok := cur.taintedUintptr[name]; ok {
-			return reason, true
+// resolve finds the variable a name refers to: the innermost declaration in this
+// function or the functions around it, else a package variable. It returns the
+// scope that holds what is known about the variable and its key there.
+func (s *funcScope) resolve(name string) (*funcScope, string) {
+	for cur := s; ; cur = cur.parent {
+		for i := len(cur.frames) - 1; i >= 0; i-- {
+			if key, ok := cur.frames[i][name]; ok {
+				return cur, key
+			}
+		}
+		if cur.parent == nil {
+			return cur, name
 		}
 	}
-	return "", false
+}
+
+func (s *funcScope) pushBlock() { s.frames = append(s.frames, nil) }
+func (s *funcScope) popBlock()  { s.frames = s.frames[:len(s.frames)-1] }
+
+// newKey reserves a key for a variable that bind makes visible.
+func (s *funcScope) newKey(name string) string {
+	s.declared[name]++
+	if n := s.declared[name]; n > 1 {
+		return name + "#" + strconv.Itoa(n)
+	}
+	return name
+}
+
+func (s *funcScope) bind(name, key string) {
+	top := len(s.frames) - 1
+	if s.frames[top] == nil {
+		s.frames[top] = make(map[string]string)
+	}
+	s.frames[top][name] = key
+}
+
+func (s *funcScope) inCurrentBlock(name string) bool {
+	_, ok := s.frames[len(s.frames)-1][name]
+	return ok
+}
+
+func (s *funcScope) lookupTaintedUintptr(name string) (string, bool) {
+	d, key := s.resolve(name)
+	reason, ok := d.taintedUintptr[key]
+	return reason, ok
 }
 
 func (s *funcScope) isAnyUintptr(name string) bool {
-	for cur := s; cur != nil; cur = cur.parent {
-		if cur.anyUintptr[name] {
-			return true
-		}
-	}
-	return false
+	d, key := s.resolve(name)
+	return d.anyUintptr[key]
 }
 
 // isIntVar reports whether name was declared with a non-uintptr integer type.
 func (s *funcScope) isIntVar(name string) bool {
-	for cur := s; cur != nil; cur = cur.parent {
-		if cur.intVars[name] {
-			return true
-		}
-	}
-	return false
+	d, key := s.resolve(name)
+	return d.intVars[key]
 }
 
 func (s *funcScope) isUnsafePtr(name string) bool {
-	for cur := s; cur != nil; cur = cur.parent {
-		if cur.unsafePtrVars[name] {
-			return true
-		}
-	}
-	return false
+	d, key := s.resolve(name)
+	return d.unsafePtrVars[key]
 }
 
 func (s *funcScope) isGoPtr(name string) bool {
-	for cur := s; cur != nil; cur = cur.parent {
-		if cur.goPtrVars[name] {
-			return true
-		}
-	}
-	return false
+	d, key := s.resolve(name)
+	return d.goPtrVars[key]
 }
 
 func (s *funcScope) hasGoPtrs(name string) bool {
-	for cur := s; cur != nil; cur = cur.parent {
-		if cur.containsGoPtrs[name] {
-			return true
-		}
-	}
-	return false
+	d, key := s.resolve(name)
+	return d.containsGoPtrs[key]
 }
 
 func (s *funcScope) pointsToGoPtrs(name string) bool {
-	for cur := s; cur != nil; cur = cur.parent {
-		if cur.pointsToNestedGoPtr[name] {
-			return true
-		}
-	}
-	return false
+	d, key := s.resolve(name)
+	return d.pointsToNestedGoPtr[key]
 }
 
 func (s *funcScope) isCAlloc(name string) bool {
-	for cur := s; cur != nil; cur = cur.parent {
-		if cur.cAllocVars[name] {
-			return true
-		}
-	}
-	return false
+	d, key := s.resolve(name)
+	return d.cAllocVars[key]
 }
 
 func (s *funcScope) sliceElemType(name string) (ast.Expr, bool) {
-	for cur := s; cur != nil; cur = cur.parent {
-		if elt, ok := cur.sliceVars[name]; ok {
-			return elt, true
-		}
-	}
-	return nil, false
+	d, key := s.resolve(name)
+	elt, ok := d.sliceVars[key]
+	return elt, ok
 }
 
 func (s *funcScope) isStringVar(name string) bool {
-	for cur := s; cur != nil; cur = cur.parent {
-		if cur.stringVars[name] {
-			return true
-		}
-	}
-	return false
+	d, key := s.resolve(name)
+	return d.stringVars[key]
 }
 
 func (s *funcScope) isReflectVal(name string) bool {
-	for cur := s; cur != nil; cur = cur.parent {
-		if cur.reflectValVars[name] {
-			return true
-		}
-	}
-	return false
+	d, key := s.resolve(name)
+	return d.reflectValVars[key]
 }
 
 func (s *funcScope) lookupSliceHeader(name string) (*sliceHeaderInfo, bool) {
-	for cur := s; cur != nil; cur = cur.parent {
-		if info, ok := cur.sliceHeaderVars[name]; ok {
-			return info, true
-		}
-	}
-	return nil, false
+	d, key := s.resolve(name)
+	info, ok := d.sliceHeaderVars[key]
+	return info, ok
 }
 
 func (s *funcScope) isSliceHeaderPtr(name string) bool {
-	for cur := s; cur != nil; cur = cur.parent {
-		if cur.sliceHeaderPtrVars[name] {
-			return true
-		}
-	}
-	return false
+	d, key := s.resolve(name)
+	return d.sliceHeaderPtrVars[key]
 }
 
 func (s *funcScope) lookupPinner(name string) (*pinnerState, bool) {
-	for cur := s; cur != nil; cur = cur.parent {
-		if p, ok := cur.pinnerVars[name]; ok {
-			return p, true
-		}
-	}
-	return nil, false
+	d, key := s.resolve(name)
+	p, ok := d.pinnerVars[key]
+	return p, ok
 }
 
 func (s *funcScope) lookupHandle(name string) (*handleState, bool) {
-	for cur := s; cur != nil; cur = cur.parent {
-		if h, ok := cur.cgoHandleVars[name]; ok {
-			return h, true
-		}
-	}
-	return nil, false
+	d, key := s.resolve(name)
+	h, ok := d.cgoHandleVars[key]
+	return h, ok
 }
 
 func (s *funcScope) isFuncVar(name string) bool {
-	for cur := s; cur != nil; cur = cur.parent {
-		if cur.funcVars[name] {
-			return true
-		}
-	}
-	return false
+	d, key := s.resolve(name)
+	return d.funcVars[key]
 }
 
 func (s *funcScope) isPinnedTarget(name string) bool {
@@ -263,7 +250,7 @@ func (s *funcScope) isPinnedTarget(name string) bool {
 	return false
 }
 
-func inspectFile(fset *token.FileSet, filename string, file *ast.File, lines []string) ([]Violation, int) {
+func inspectFile(fset *token.FileSet, filename string, file *ast.File, lines []string, pkg *packageTypes) ([]Violation, []Violation) {
 	fc := &fileContext{
 		fset:                fset,
 		filename:            filename,
@@ -277,6 +264,12 @@ func inspectFile(fset *token.FileSet, filename string, file *ast.File, lines []s
 		suppressions:        make(map[int]map[RuleID]bool),
 		emitted:             make(map[dedupKey]bool),
 		handledReflectNodes: make(map[ast.Node]bool),
+		pkg:                 pkg,
+	}
+
+	if fc.pkg == nil {
+		fc.pkg = newPackageTypes()
+		fc.pkg.add(file)
 	}
 
 	fc.parseImports(file)
@@ -284,12 +277,14 @@ func inspectFile(fset *token.FileSet, filename string, file *ast.File, lines []s
 	fc.collectFileTypes(file)
 
 	pkgScope := newFuncScope(nil, "")
+	// Package variables may be declared below the functions that use them.
+	for _, decl := range file.Decls {
+		if d, ok := decl.(*ast.GenDecl); ok && d.Tok == token.VAR {
+			fc.inspectGenDecl(pkgScope, d, true)
+		}
+	}
 	for _, decl := range file.Decls {
 		switch d := decl.(type) {
-		case *ast.GenDecl:
-			if d.Tok == token.VAR {
-				fc.inspectGenDecl(pkgScope, d, true)
-			}
 		case *ast.FuncDecl:
 			name := d.Name.Name
 			if d.Recv != nil && len(d.Recv.List) > 0 {
@@ -303,6 +298,45 @@ func inspectFile(fset *token.FileSet, filename string, file *ast.File, lines []s
 	}
 
 	return fc.violations, fc.suppressed
+}
+
+// packageTypes holds the type declarations of all files of a package. It is
+// read-only once the inspection starts.
+type packageTypes struct {
+	structs map[string]*ast.StructType
+	others  map[string]ast.Expr
+	// pointerFuncs holds the functions that return a typed pointer, so that a
+	// uintptr argument does not make their result an address in a uintptr.
+	pointerFuncs map[string]bool
+}
+
+func newPackageTypes() *packageTypes {
+	return &packageTypes{structs: make(map[string]*ast.StructType), others: make(map[string]ast.Expr), pointerFuncs: make(map[string]bool)}
+}
+
+func (pt *packageTypes) add(file *ast.File) {
+	for _, decl := range file.Decls {
+		if fd, ok := decl.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Type.Results != nil && len(fd.Type.Results.List) > 0 {
+			if _, ok := fd.Type.Results.List[0].Type.(*ast.StarExpr); ok {
+				pt.pointerFuncs[fd.Name.Name] = true
+			}
+		}
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.TYPE {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			ts, ok := spec.(*ast.TypeSpec)
+			if !ok {
+				continue
+			}
+			if st, ok := ts.Type.(*ast.StructType); ok {
+				pt.structs[ts.Name.Name] = st
+			} else {
+				pt.others[ts.Name.Name] = ts.Type
+			}
+		}
+	}
 }
 
 func formatRecvType(expr ast.Expr) string {
@@ -353,17 +387,18 @@ func (fc *fileContext) parseImports(file *ast.File) {
 
 func (fc *fileContext) parseComments(file *ast.File) {
 	for _, cg := range file.Comments {
+		groupEnd := fc.fset.PositionFor(cg.End(), false).Line
 		for _, c := range cg.List {
 			text := c.Text
 			if strings.HasPrefix(text, "//export ") {
 				fc.hasExportDirective = true
 			}
-			fc.parseSuppressionComment(c)
+			fc.parseSuppressionComment(c, groupEnd)
 		}
 	}
 }
 
-func (fc *fileContext) parseSuppressionComment(c *ast.Comment) {
+func (fc *fileContext) parseSuppressionComment(c *ast.Comment, groupEnd int) {
 	text := strings.TrimSpace(c.Text)
 	if strings.HasPrefix(text, "//") {
 		text = strings.TrimSpace(strings.TrimPrefix(text, "//"))
@@ -373,13 +408,16 @@ func (fc *fileContext) parseSuppressionComment(c *ast.Comment) {
 		return
 	}
 
-	lower := strings.ToLower(text)
+	// Only a comment that starts with the directive counts, not one about it.
 	const directive = "clino:ignore"
-	idx := strings.Index(lower, directive)
-	if idx < 0 {
+	if len(text) < len(directive) || !strings.EqualFold(text[:len(directive)], directive) {
 		return
 	}
-	rest := strings.TrimSpace(text[idx+len(directive):])
+	rest := text[len(directive):]
+	if rest != "" && !strings.ContainsRune(" \t\r\n-/,:", rune(rest[0])) {
+		return
+	}
+	rest = strings.TrimSpace(strings.TrimPrefix(rest, ":"))
 	// Stop at explanation separator if user wrote "// clino:ignore CLINO-003 -- reason"
 	if sep := strings.Index(rest, "--"); sep >= 0 {
 		rest = strings.TrimSpace(rest[:sep])
@@ -388,12 +426,12 @@ func (fc *fileContext) parseSuppressionComment(c *ast.Comment) {
 		rest = strings.TrimSpace(rest[:sep])
 	}
 
-	pos := fc.fset.Position(c.Pos())
+	pos := fc.fset.PositionFor(c.Pos(), false)
 	targetLine := pos.Line
 	if pos.Line > 0 && pos.Line <= len(fc.lines) {
 		trimmedLine := strings.TrimSpace(fc.lines[pos.Line-1])
 		if strings.HasPrefix(trimmedLine, "//") || strings.HasPrefix(trimmedLine, "/*") {
-			targetLine = pos.Line + 1
+			targetLine = groupEnd + 1 // the comment may go on over several lines
 		}
 	}
 
@@ -411,9 +449,13 @@ func (fc *fileContext) parseSuppressionComment(c *ast.Comment) {
 	})
 	matchedAny := false
 	for _, f := range fields {
+		if strings.HasPrefix(strings.ToUpper(f), "CLINO") {
+			// A rule was named. If it is misspelt, nothing is suppressed, rather
+			// than everything.
+			matchedAny = true
+		}
 		if id, ok := ResolveRuleID(f); ok {
 			fc.suppressions[targetLine][id] = true
-			matchedAny = true
 		}
 	}
 	if !matchedAny {
@@ -450,11 +492,7 @@ func (fc *fileContext) collectFileTypes(file *ast.File) {
 }
 
 func (fc *fileContext) emit(pos token.Pos, rule RuleID, fnName, message string) {
-	p := fc.fset.Position(pos)
-	if fc.isSuppressed(p.Line, rule) {
-		fc.suppressed++
-		return
-	}
+	p := fc.fset.PositionFor(pos, false)
 	key := dedupKey{line: p.Line, rule: rule}
 	if fc.emitted[key] {
 		return
@@ -466,7 +504,7 @@ func (fc *fileContext) emit(pos token.Pos, rule RuleID, fnName, message string) 
 	if sev == "" {
 		sev = SeverityError
 	}
-	fc.violations = append(fc.violations, Violation{
+	v := Violation{
 		Rule:        rule,
 		Severity:    sev,
 		File:        fc.filename,
@@ -477,7 +515,12 @@ func (fc *fileContext) emit(pos token.Pos, rule RuleID, fnName, message string) 
 		Snippet:     getLineSnippet(fc.lines, p.Line),
 		Remediation: meta.Remediation,
 		CWE:         meta.CWE,
-	})
+	}
+	if fc.isSuppressed(p.Line, rule) {
+		fc.suppressed = append(fc.suppressed, v)
+	} else {
+		fc.violations = append(fc.violations, v)
+	}
 }
 
 func (fc *fileContext) inspectFunc(parent *funcScope, name string, recv *ast.FieldList, ftype *ast.FuncType, body *ast.BlockStmt) {
@@ -495,7 +538,7 @@ func (fc *fileContext) inspectFunc(parent *funcScope, name string, recv *ast.Fie
 				if ident.Name == "_" {
 					continue
 				}
-				s.localVars[ident.Name] = true
+				s.bind(ident.Name, s.newKey(ident.Name))
 				fc.recordVarType(s, ident.Name, field.Type, isParam, ident.Pos())
 			}
 		}
@@ -511,8 +554,18 @@ func (fc *fileContext) inspectFunc(parent *funcScope, name string, recv *ast.Fie
 	fc.finalizeScope(s)
 }
 
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 func (fc *fileContext) finalizeScope(s *funcScope) {
-	for _, p := range s.pinnerVars {
+	for _, key := range sortedKeys(s.pinnerVars) {
+		p := s.pinnerVars[key]
 		if p.pinned && !p.unpinned && !p.escaped {
 			fc.emit(
 				p.pinPos,
@@ -523,8 +576,9 @@ func (fc *fileContext) finalizeScope(s *funcScope) {
 		}
 	}
 
-	for _, h := range s.cgoHandleVars {
-		if !h.deleted && !h.escaped && !fc.hasExportDirective {
+	for _, key := range sortedKeys(s.cgoHandleVars) {
+		h := s.cgoHandleVars[key]
+		if h.created && !h.deleted && !h.escaped && !fc.hasExportDirective {
 			fc.emit(
 				h.createPos,
 				RuleCGoPinningHazard,
@@ -534,7 +588,8 @@ func (fc *fileContext) finalizeScope(s *funcScope) {
 		}
 	}
 
-	for _, sh := range s.sliceHeaderVars {
+	for _, key := range sortedKeys(s.sliceHeaderVars) {
+		sh := s.sliceHeaderVars[key]
 		if !sh.convertedToUnsafe && sh.fromLocalDecl {
 			rule := RuleUnsafeSliceHeader
 			kind := "SliceHeader"
@@ -557,44 +612,45 @@ func (fc *fileContext) recordVarType(s *funcScope, name string, typ ast.Expr, is
 		return
 	}
 	typ = unwrapParen(typ)
+	d, key := s.resolve(name)
 	switch t := typ.(type) {
 	case *ast.Ident:
 		switch t.Name {
 		case "uintptr":
-			s.anyUintptr[name] = true
+			d.anyUintptr[key] = true
 		case "int", "int8", "int16", "int32", "int64",
 			"uint", "uint8", "uint16", "uint32", "uint64", "byte", "rune":
-			s.intVars[name] = true
+			d.intVars[key] = true
 		case "string":
-			s.stringVars[name] = true
-			s.containsGoPtrs[name] = true
+			d.stringVars[key] = true
+			d.containsGoPtrs[key] = true
 		case "any", "error":
-			s.containsGoPtrs[name] = true
+			d.containsGoPtrs[key] = true
 		default:
 			if fc.typeContainsGoPointer(t, nil) {
-				s.containsGoPtrs[name] = true
+				d.containsGoPtrs[key] = true
 			}
 		}
 	case *ast.SelectorExpr:
 		if fc.isUnsafePointerType(t) {
-			s.unsafePtrVars[name] = true
+			d.unsafePtrVars[key] = true
 		} else if fc.isRuntimePinnerType(t) {
-			s.pinnerVars[name] = &pinnerState{
+			d.pinnerVars[key] = &pinnerState{
 				name:          name,
 				escaped:       isParam,
 				pinnedTargets: make(map[string]bool),
 			}
 		} else if fc.isCGoHandleType(t) {
-			s.cgoHandleVars[name] = &handleState{
+			d.cgoHandleVars[key] = &handleState{
 				name:      name,
 				createPos: pos,
 				escaped:   isParam,
 			}
 		} else if fc.isReflectValueType(t) {
-			s.reflectValVars[name] = true
+			d.reflectValVars[key] = true
 		} else if kind, ok := fc.reflectHeaderKind(t); ok {
 			fc.handledReflectNodes[t] = true
-			s.sliceHeaderVars[name] = &sliceHeaderInfo{
+			d.sliceHeaderVars[key] = &sliceHeaderInfo{
 				pos:           pos,
 				isString:      kind == "StringHeader",
 				fromLocalDecl: !isParam,
@@ -602,37 +658,37 @@ func (fc *fileContext) recordVarType(s *funcScope, name string, typ ast.Expr, is
 		}
 	case *ast.StarExpr:
 		if fc.isCTypeExpr(t.X) {
-			s.cAllocVars[name] = true
+			d.cAllocVars[key] = true
 		} else if fc.isRuntimePinnerType(t.X) {
-			s.pinnerVars[name] = &pinnerState{
+			d.pinnerVars[key] = &pinnerState{
 				name:          name,
 				escaped:       isParam,
 				pinnedTargets: make(map[string]bool),
 			}
 		} else if _, ok := fc.reflectHeaderKind(t.X); ok {
-			s.sliceHeaderPtrVars[name] = true
+			d.sliceHeaderPtrVars[key] = true
 		} else {
-			s.goPtrVars[name] = true
-			s.containsGoPtrs[name] = true
+			d.goPtrVars[key] = true
+			d.containsGoPtrs[key] = true
 			if fc.typeContainsGoPointer(t.X, nil) {
-				s.pointsToNestedGoPtr[name] = true
+				d.pointsToNestedGoPtr[key] = true
 			}
 		}
 	case *ast.ArrayType:
 		if t.Len == nil {
-			s.sliceVars[name] = t.Elt
-			s.containsGoPtrs[name] = true
+			d.sliceVars[key] = t.Elt
+			d.containsGoPtrs[key] = true
 		} else if fc.typeContainsGoPointer(t.Elt, nil) {
-			s.containsGoPtrs[name] = true
+			d.containsGoPtrs[key] = true
 		}
 	case *ast.MapType, *ast.ChanType, *ast.InterfaceType:
-		s.containsGoPtrs[name] = true
+		d.containsGoPtrs[key] = true
 	case *ast.FuncType:
-		s.containsGoPtrs[name] = true
-		s.funcVars[name] = true
+		d.containsGoPtrs[key] = true
+		d.funcVars[key] = true
 	case *ast.StructType:
 		if fc.structContainsGoPointer(t, nil) {
-			s.containsGoPtrs[name] = true
+			d.containsGoPtrs[key] = true
 		}
 	}
 }
@@ -641,6 +697,8 @@ func (fc *fileContext) inspectBlock(s *funcScope, block *ast.BlockStmt) {
 	if block == nil {
 		return
 	}
+	s.pushBlock()
+	defer s.popBlock()
 	for _, stmt := range block.List {
 		fc.inspectStmt(s, stmt)
 	}
@@ -679,6 +737,8 @@ func (fc *fileContext) inspectStmt(s *funcScope, stmt ast.Stmt) {
 		}
 
 	case *ast.IfStmt:
+		s.pushBlock()
+		defer s.popBlock()
 		if st.Init != nil {
 			fc.inspectStmt(s, st.Init)
 		}
@@ -689,6 +749,8 @@ func (fc *fileContext) inspectStmt(s *funcScope, stmt ast.Stmt) {
 		}
 
 	case *ast.ForStmt:
+		s.pushBlock()
+		defer s.popBlock()
 		if st.Init != nil {
 			fc.inspectStmt(s, st.Init)
 		}
@@ -697,10 +759,25 @@ func (fc *fileContext) inspectStmt(s *funcScope, stmt ast.Stmt) {
 		fc.inspectBlock(s, st.Body)
 
 	case *ast.RangeStmt:
+		s.pushBlock()
+		defer s.popBlock()
 		fc.inspectExpr(s, st.X)
+		if st.Tok == token.DEFINE {
+			for i, v := range []ast.Expr{st.Key, st.Value} {
+				if ident, ok := v.(*ast.Ident); ok && ident.Name != "_" {
+					key := s.newKey(ident.Name)
+					s.bind(ident.Name, key)
+					if i == 0 {
+						s.intVars[key] = true // an index or count; map keys that hold addresses are not tracked
+					}
+				}
+			}
+		}
 		fc.inspectBlock(s, st.Body)
 
 	case *ast.SwitchStmt:
+		s.pushBlock()
+		defer s.popBlock()
 		if st.Init != nil {
 			fc.inspectStmt(s, st.Init)
 		}
@@ -708,6 +785,8 @@ func (fc *fileContext) inspectStmt(s *funcScope, stmt ast.Stmt) {
 		fc.inspectBlock(s, st.Body)
 
 	case *ast.TypeSwitchStmt:
+		s.pushBlock()
+		defer s.popBlock()
 		if st.Init != nil {
 			fc.inspectStmt(s, st.Init)
 		}
@@ -715,6 +794,8 @@ func (fc *fileContext) inspectStmt(s *funcScope, stmt ast.Stmt) {
 		fc.inspectBlock(s, st.Body)
 
 	case *ast.CaseClause:
+		s.pushBlock()
+		defer s.popBlock()
 		for _, expr := range st.List {
 			fc.inspectExpr(s, expr)
 		}
@@ -726,6 +807,8 @@ func (fc *fileContext) inspectStmt(s *funcScope, stmt ast.Stmt) {
 		fc.inspectBlock(s, st.Body)
 
 	case *ast.CommClause:
+		s.pushBlock()
+		defer s.popBlock()
 		fc.inspectStmt(s, st.Comm)
 		for _, bodyStmt := range st.Body {
 			fc.inspectStmt(s, bodyStmt)
@@ -734,6 +817,7 @@ func (fc *fileContext) inspectStmt(s *funcScope, stmt ast.Stmt) {
 	case *ast.SendStmt:
 		fc.inspectExpr(s, st.Chan)
 		fc.inspectExpr(s, st.Value)
+		fc.markReturnedEscapes(s, st.Value)
 
 	case *ast.IncDecStmt:
 		fc.inspectExpr(s, st.X)
@@ -763,20 +847,35 @@ func (fc *fileContext) inspectGenDecl(s *funcScope, gd *ast.GenDecl, isPkgLevel 
 			if !ok {
 				continue
 			}
+			for _, rhs := range vs.Values {
+				fc.inspectExpr(s, rhs)
+			}
+			// The names are not in scope in their own initial values.
+			keys := make([]string, len(vs.Names))
+			for i, ident := range vs.Names {
+				var rhs ast.Expr
+				if i < len(vs.Values) {
+					rhs = vs.Values[i]
+				} else if len(vs.Values) == 1 {
+					rhs = vs.Values[0]
+				}
+				if ident.Name == "_" {
+					if rhs != nil {
+						fc.checkDiscardedRHS(s, rhs)
+					}
+					continue
+				}
+				keys[i] = s.newKey(ident.Name)
+				if rhs != nil {
+					fc.markStoredEscapes(s, rhs)
+					fc.recordVarInit(s, s, keys[i], ident.Name, rhs, ident.Pos())
+				}
+			}
 			for i, ident := range vs.Names {
 				if ident.Name != "_" {
-					if !isPkgLevel {
-						s.localVars[ident.Name] = true
-					}
-					fc.recordVarType(s, ident.Name, vs.Type, isPkgLevel, ident.Pos())
-				}
-				if i < len(vs.Values) {
-					rhs := vs.Values[i]
-					fc.inspectExpr(s, rhs)
-					if ident.Name != "_" {
-						fc.recordVarInit(s, ident.Name, rhs, ident.Pos())
-					} else {
-						fc.checkDiscardedRHS(s, rhs)
+					s.bind(ident.Name, keys[i])
+					if vs.Type != nil {
+						fc.recordVarType(s, ident.Name, vs.Type, isPkgLevel, ident.Pos())
 					}
 				}
 			}
@@ -797,6 +896,8 @@ func (fc *fileContext) inspectAssignStmt(s *funcScope, stmt *ast.AssignStmt) {
 		}
 	}
 
+	type binding struct{ name, key string }
+	var fresh []binding // visible only after the whole statement
 	for i, lhs := range stmt.Lhs {
 		var rhs ast.Expr
 		if i < len(stmt.Rhs) {
@@ -821,6 +922,8 @@ func (fc *fileContext) inspectAssignStmt(s *funcScope, stmt *ast.AssignStmt) {
 		if rhs != nil {
 			if _, isIdent := lhs.(*ast.Ident); !isIdent {
 				fc.markReturnedEscapes(s, rhs)
+			} else {
+				fc.markStoredEscapes(s, rhs)
 			}
 		}
 
@@ -835,21 +938,39 @@ func (fc *fileContext) inspectAssignStmt(s *funcScope, stmt *ast.AssignStmt) {
 			continue
 		}
 
-		if stmt.Tok == token.DEFINE {
-			s.localVars[ident.Name] = true
+		d, key := s.resolve(ident.Name)
+		if stmt.Tok == token.DEFINE && !s.inCurrentBlock(ident.Name) {
+			d, key = s, s.newKey(ident.Name)
+			fresh = append(fresh, binding{ident.Name, key})
 		}
 
 		// Handle compound assignment like `u += 8`
 		if stmt.Tok == token.ADD_ASSIGN || stmt.Tok == token.SUB_ASSIGN || stmt.Tok == token.OR_ASSIGN || stmt.Tok == token.AND_ASSIGN {
 			if _, tainted := s.lookupTaintedUintptr(ident.Name); tainted {
-				s.taintedUintptr[ident.Name] = "mutated uintptr variable"
+				d.taintedUintptr[key] = "mutated uintptr variable"
 			}
 			continue
 		}
 
 		if rhs != nil {
-			fc.recordVarInit(s, ident.Name, rhs, ident.Pos())
+			fc.recordVarInit(s, d, key, ident.Name, rhs, ident.Pos())
 		}
+	}
+	for _, b := range fresh {
+		s.bind(b.name, b.key)
+	}
+}
+
+// markStoredEscapes marks pinners and handles that rhs copies into another
+// variable or into a composite literal: whoever holds that releases them.
+func (fc *fileContext) markStoredEscapes(s *funcScope, rhs ast.Expr) {
+	rhs = unwrapParen(rhs)
+	if u, ok := rhs.(*ast.UnaryExpr); ok && u.Op == token.AND {
+		rhs = unwrapParen(u.X)
+	}
+	switch rhs.(type) {
+	case *ast.Ident, *ast.CompositeLit:
+		fc.markReturnedEscapes(s, rhs)
 	}
 }
 
@@ -868,38 +989,47 @@ func (fc *fileContext) checkDiscardedRHS(s *funcScope, rhs ast.Expr) {
 	}
 }
 
-func (fc *fileContext) recordVarInit(s *funcScope, name string, rhs ast.Expr, pos token.Pos) {
+// recordVarInit records what is known about variable name, stored under key in d,
+// after rhs was assigned to it. Names inside rhs are looked up in s.
+func (fc *fileContext) recordVarInit(s, d *funcScope, key, name string, rhs ast.Expr, pos token.Pos) {
 	rhs = unwrapParen(rhs)
 
 	// 1. Track pointer-derived uintptr variables (CLINO-001).
 	if reason, ok := fc.exprTaintedUintptrReason(s, rhs); ok {
-		s.taintedUintptr[name] = reason
-		s.anyUintptr[name] = true
-	} else if fc.isUintptrCall(rhs) {
-		s.anyUintptr[name] = true
+		d.taintedUintptr[key] = reason
+		d.anyUintptr[key] = true
+	} else if fc.isUintptrCall(rhs) || fc.isUintptrValue(s, rhs) {
+		d.anyUintptr[key] = true
+	}
+
+	// An integer variable is an offset, unless an address was put into it.
+	if fc.isIntegerExpr(s, rhs) {
+		d.intVars[key] = true
+	} else if fc.containsUintptrCall(rhs) || fc.findAnyUintptrIdentInExpr(s, rhs) != "" {
+		delete(d.intVars, key)
 	}
 
 	// 2. Track unsafe.Pointer variables.
 	if call, ok := rhs.(*ast.CallExpr); ok && fc.isUnsafePointerCall(call) {
-		s.unsafePtrVars[name] = true
+		d.unsafePtrVars[key] = true
 		if len(call.Args) == 1 {
 			if unpinned, _ := fc.isUnpinnedGoPointerExpr(s, call.Args[0]); unpinned {
-				s.goPtrVars[name] = true
+				d.goPtrVars[key] = true
 			}
 		}
 	}
 	if call, ok := rhs.(*ast.CallExpr); ok && fc.isUnsafeAddCall(call) {
-		s.unsafePtrVars[name] = true
+		d.unsafePtrVars[key] = true
 	}
 
 	// 3. Track C-allocated variables and C pointer casts.
 	if fc.isCAllocExpr(s, rhs) {
-		s.cAllocVars[name] = true
+		d.cAllocVars[key] = true
 	}
 
 	// 4. Track runtime.Pinner creation.
 	if fc.isPinnerInitExpr(rhs) {
-		s.pinnerVars[name] = &pinnerState{
+		d.pinnerVars[key] = &pinnerState{
 			name:          name,
 			pinnedTargets: make(map[string]bool),
 		}
@@ -907,22 +1037,23 @@ func (fc *fileContext) recordVarInit(s *funcScope, name string, rhs ast.Expr, po
 
 	// 5. Track cgo.NewHandle creation.
 	if call, ok := rhs.(*ast.CallExpr); ok && fc.isCGoNewHandleCall(call) {
-		s.cgoHandleVars[name] = &handleState{
+		d.cgoHandleVars[key] = &handleState{
 			name:      name,
+			created:   true,
 			createPos: call.Pos(),
 		}
 	}
 
 	// 6. Track reflect.Value variables.
 	if call, ok := rhs.(*ast.CallExpr); ok && fc.isReflectValueOfCall(call) {
-		s.reflectValVars[name] = true
+		d.reflectValVars[key] = true
 	}
 
 	// 7. Track *reflect.SliceHeader / *reflect.StringHeader casts.
 	if call, ok := rhs.(*ast.CallExpr); ok {
 		if target, ok := unwrapParen(call.Fun).(*ast.StarExpr); ok {
 			if _, isHdr := fc.reflectHeaderKind(target.X); isHdr {
-				s.sliceHeaderPtrVars[name] = true
+				d.sliceHeaderPtrVars[key] = true
 			}
 		}
 	}
@@ -930,7 +1061,7 @@ func (fc *fileContext) recordVarInit(s *funcScope, name string, rhs ast.Expr, po
 	// 8. Track value reflect.SliceHeader / reflect.StringHeader composite literals.
 	if comp, ok := rhs.(*ast.CompositeLit); ok {
 		if kind, isHdr := fc.reflectHeaderKind(comp.Type); isHdr {
-			s.sliceHeaderVars[name] = &sliceHeaderInfo{
+			d.sliceHeaderVars[key] = &sliceHeaderInfo{
 				pos:             pos,
 				isString:        kind == "StringHeader",
 				fromLocalDecl:   false,
@@ -943,23 +1074,23 @@ func (fc *fileContext) recordVarInit(s *funcScope, name string, rhs ast.Expr, po
 	switch e := rhs.(type) {
 	case *ast.UnaryExpr:
 		if e.Op == token.AND {
-			s.goPtrVars[name] = true
-			s.containsGoPtrs[name] = true
+			d.goPtrVars[key] = true
+			d.containsGoPtrs[key] = true
 			target := unwrapParen(e.X)
 			switch tgt := target.(type) {
 			case *ast.CompositeLit:
 				if fc.compositeLitHasGoPointers(s, tgt) || fc.typeContainsGoPointer(tgt.Type, nil) {
-					s.pointsToNestedGoPtr[name] = true
+					d.pointsToNestedGoPtr[key] = true
 				}
 			case *ast.Ident:
 				if s.hasGoPtrs(tgt.Name) || s.isGoPtr(tgt.Name) {
-					s.pointsToNestedGoPtr[name] = true
+					d.pointsToNestedGoPtr[key] = true
 				}
 			case *ast.IndexExpr:
 				if baseIdent, ok := unwrapParen(tgt.X).(*ast.Ident); ok {
 					if eltType, isSlice := s.sliceElemType(baseIdent.Name); isSlice {
 						if fc.typeContainsGoPointer(eltType, nil) {
-							s.pointsToNestedGoPtr[name] = true
+							d.pointsToNestedGoPtr[key] = true
 						}
 					}
 				}
@@ -967,83 +1098,83 @@ func (fc *fileContext) recordVarInit(s *funcScope, name string, rhs ast.Expr, po
 		}
 	case *ast.CompositeLit:
 		if arr, ok := e.Type.(*ast.ArrayType); ok && arr.Len == nil {
-			s.sliceVars[name] = arr.Elt
-			s.containsGoPtrs[name] = true
+			d.sliceVars[key] = arr.Elt
+			d.containsGoPtrs[key] = true
 		} else if _, ok := e.Type.(*ast.MapType); ok {
-			s.containsGoPtrs[name] = true
+			d.containsGoPtrs[key] = true
 		} else if fc.typeContainsGoPointer(e.Type, nil) || fc.compositeLitHasGoPointers(s, e) {
-			s.containsGoPtrs[name] = true
+			d.containsGoPtrs[key] = true
 		}
 	case *ast.BasicLit:
 		if e.Kind == token.STRING {
-			s.stringVars[name] = true
-			s.containsGoPtrs[name] = true
+			d.stringVars[key] = true
+			d.containsGoPtrs[key] = true
 		}
 	case *ast.FuncLit:
-		s.funcVars[name] = true
-		s.containsGoPtrs[name] = true
+		d.funcVars[key] = true
+		d.containsGoPtrs[key] = true
 	case *ast.CallExpr:
 		if ident, ok := e.Fun.(*ast.Ident); ok {
 			switch ident.Name {
 			case "make":
 				if len(e.Args) > 0 {
 					if arr, ok := e.Args[0].(*ast.ArrayType); ok && arr.Len == nil {
-						s.sliceVars[name] = arr.Elt
+						d.sliceVars[key] = arr.Elt
 					}
-					s.containsGoPtrs[name] = true
+					d.containsGoPtrs[key] = true
 				}
 			case "new":
 				if len(e.Args) == 1 {
 					if fc.isRuntimePinnerType(e.Args[0]) {
-						s.pinnerVars[name] = &pinnerState{
+						d.pinnerVars[key] = &pinnerState{
 							name:          name,
 							pinnedTargets: make(map[string]bool),
 						}
 					} else {
-						s.goPtrVars[name] = true
-						s.containsGoPtrs[name] = true
+						d.goPtrVars[key] = true
+						d.containsGoPtrs[key] = true
 						if fc.typeContainsGoPointer(e.Args[0], nil) {
-							s.pointsToNestedGoPtr[name] = true
+							d.pointsToNestedGoPtr[key] = true
 						}
 					}
 				}
 			case "string":
-				s.stringVars[name] = true
-				s.containsGoPtrs[name] = true
+				d.stringVars[key] = true
+				d.containsGoPtrs[key] = true
 			}
 		}
 		if fc.isUnsafeSliceCall(e) {
-			s.containsGoPtrs[name] = true
+			d.containsGoPtrs[key] = true
 		}
 		if fc.isUnsafePointerCall(e) && len(e.Args) == 1 {
 			if _, risky := fc.cgoInternalPointerRisk(s, e.Args[0]); risky {
-				s.pointsToNestedGoPtr[name] = true
+				d.pointsToNestedGoPtr[key] = true
 			}
 		}
 	case *ast.Ident:
 		if s.isUnsafePtr(e.Name) {
-			s.unsafePtrVars[name] = true
+			d.unsafePtrVars[key] = true
 		}
 		if s.isGoPtr(e.Name) {
-			s.goPtrVars[name] = true
+			d.goPtrVars[key] = true
 		}
 		if s.hasGoPtrs(e.Name) {
-			s.containsGoPtrs[name] = true
+			d.containsGoPtrs[key] = true
 		}
 		if s.pointsToGoPtrs(e.Name) {
-			s.pointsToNestedGoPtr[name] = true
+			d.pointsToNestedGoPtr[key] = true
 		}
 		if s.isCAlloc(e.Name) {
-			s.cAllocVars[name] = true
+			d.cAllocVars[key] = true
 		}
 		if elt, ok := s.sliceElemType(e.Name); ok {
-			s.sliceVars[name] = elt
+			d.sliceVars[key] = elt
 		}
 		if s.isStringVar(e.Name) {
-			s.stringVars[name] = true
+			d.stringVars[key] = true
 		}
 		if s.isFuncVar(e.Name) {
-			s.funcVars[name] = true
+			d.funcVars[key] = true
 		}
 	}
 }
@@ -1660,6 +1791,12 @@ func (fc *fileContext) typeContainsGoPointer(expr ast.Expr, visiting map[string]
 		if alias, ok := fc.typeAliases[t.Name]; ok {
 			return fc.typeContainsGoPointer(alias, visiting)
 		}
+		if st, ok := fc.pkg.structs[t.Name]; ok {
+			return fc.structContainsGoPointer(st, visiting)
+		}
+		if other, ok := fc.pkg.others[t.Name]; ok {
+			return fc.typeContainsGoPointer(other, visiting)
+		}
 	}
 	return false
 }
@@ -1917,6 +2054,24 @@ func (fc *fileContext) exprTaintedUintptrReason(s *funcScope, expr ast.Expr) (st
 	return "", false
 }
 
+// isUintptrValue reports whether expr is a uintptr variable or arithmetic with one.
+func (fc *fileContext) isUintptrValue(s *funcScope, expr ast.Expr) bool {
+	switch e := unwrapParen(expr).(type) {
+	case *ast.Ident:
+		return s.isAnyUintptr(e.Name)
+	case *ast.BinaryExpr:
+		switch e.Op {
+		case token.SHL, token.SHR:
+			return fc.isUintptrValue(s, e.X)
+		case token.ADD, token.SUB, token.MUL, token.QUO, token.REM, token.AND, token.OR, token.XOR, token.AND_NOT:
+			return fc.isUintptrValue(s, e.X) || fc.isUintptrValue(s, e.Y)
+		}
+	case *ast.UnaryExpr:
+		return e.Op == token.XOR && fc.isUintptrValue(s, e.X)
+	}
+	return false
+}
+
 // isIntegerExpr reports whether expr is syntactically known to be a non-pointer integer:
 // integer literals, len/cap, unsafe.Sizeof/Offsetof/Alignof, non-uintptr integer conversions of
 // integer operands, variables declared with such a type, and arithmetic over those.
@@ -1958,10 +2113,37 @@ func isAddressOf(n ast.Node) bool {
 	return ok && u.Op == token.AND
 }
 
+// isPointerFuncCall reports whether n calls a function of this package that
+// returns a typed pointer.
+func (fc *fileContext) isPointerFuncCall(n ast.Node) bool {
+	call, ok := n.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	ident, ok := call.Fun.(*ast.Ident)
+	return ok && fc.pkg.pointerFuncs[ident.Name]
+}
+
+// indirectOperand returns x for x.f and x[i]. The field name is not a variable,
+// and an index selects a value without becoming part of it.
+func indirectOperand(n ast.Node) ast.Expr {
+	switch e := n.(type) {
+	case *ast.SelectorExpr:
+		return e.X
+	case *ast.IndexExpr:
+		return e.X
+	}
+	return nil
+}
+
 func (fc *fileContext) findTaintedUintptrInExpr(s *funcScope, expr ast.Expr) (string, string) {
 	var foundName, foundReason string
 	ast.Inspect(expr, func(n ast.Node) bool {
-		if foundName != "" || isAddressOf(n) {
+		if foundName != "" || isAddressOf(n) || fc.isPointerFuncCall(n) {
+			return false
+		}
+		if x := indirectOperand(n); x != nil {
+			foundName, foundReason = fc.findTaintedUintptrInExpr(s, x)
 			return false
 		}
 		ident, ok := n.(*ast.Ident)
@@ -1981,7 +2163,11 @@ func (fc *fileContext) findTaintedUintptrInExpr(s *funcScope, expr ast.Expr) (st
 func (fc *fileContext) findAnyUintptrIdentInExpr(s *funcScope, expr ast.Expr) string {
 	var found string
 	ast.Inspect(expr, func(n ast.Node) bool {
-		if found != "" || isAddressOf(n) {
+		if found != "" || isAddressOf(n) || fc.isPointerFuncCall(n) {
+			return false
+		}
+		if x := indirectOperand(n); x != nil {
+			found = fc.findAnyUintptrIdentInExpr(s, x)
 			return false
 		}
 		ident, ok := n.(*ast.Ident)
