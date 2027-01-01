@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- A package with a subdirectory was audited in pieces, because the subdirectory's files sort between its own. Types
+  declared in the other piece were unknown, so `CLINO-002` findings went missing.
+
 ## [0.3.0] - 2026-12-24
 
 ### Fixed

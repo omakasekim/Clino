@@ -192,3 +192,17 @@ func FuzzAuditSource(f *testing.F) {
 		}
 	})
 }
+
+// In sorted order p/sub/x.go stands between p/a.go and p/z.go, which split the
+// package in two.
+func TestSubdirectoryDoesNotSplitPackage(t *testing.T) {
+	dir := writeTree(t, map[string]string{
+		"a.go":     "package p\nimport \"C\"\nimport \"unsafe\"\nfunc f(t T) { C.take(unsafe.Pointer(&t)) }\n",
+		"sub/x.go": "package sub\n",
+		"z.go":     "package p\ntype T struct{ s []byte }\n",
+	})
+	v, err := New(ModeStrict).AuditDirectory(dir)
+	if err != nil || len(v) != 1 || v[0].Rule != RuleCGoInternalPointer {
+		t.Fatalf("got %v %v, want one %s", v, err, RuleCGoInternalPointer)
+	}
+}

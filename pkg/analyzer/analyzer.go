@@ -270,14 +270,19 @@ func (a *Auditor) AuditDirectoryReport(root string) (*AuditReport, error) {
 	sort.Strings(files)
 
 	// The files of a directory are audited together, so that types declared in
-	// one file are known in the others.
+	// one file are known in the others. In sorted order the files of a
+	// subdirectory can stand between those of its parent.
 	var groups [][]int
+	groupOf := make(map[string]int)
 	for i := range files {
-		if i > 0 && filepath.Dir(files[i]) == filepath.Dir(files[groups[len(groups)-1][0]]) {
-			groups[len(groups)-1] = append(groups[len(groups)-1], i)
-		} else {
-			groups = append(groups, []int{i})
+		dir := filepath.Dir(files[i])
+		g, ok := groupOf[dir]
+		if !ok {
+			g = len(groups)
+			groupOf[dir] = g
+			groups = append(groups, nil)
 		}
+		groups[g] = append(groups[g], i)
 	}
 
 	results := make([]fileResult, len(files))
