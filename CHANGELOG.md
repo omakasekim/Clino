@@ -5,7 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.1] - 2027-01-02
+
+### Changed, please check before you upgrade
+- `CLINO-001` and `CLINO-002` find more, so code that was clean with 0.3.0 can have new findings, and a CI job in strict
+  mode can fail on them. Each one names its line; a use you have checked can be marked `// clino:ignore RULE -- reason`.
 
 ### Fixed
 - A package with a subdirectory was audited in pieces, because the subdirectory's files sort between its own. Types
