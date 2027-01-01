@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CLINO-002` missed Go pointers in the memory behind a function result, a field (`&t.inner`), an array or slice element
   reached through a field, a named slice type, `unsafe.SliceData(s)`, a range variable or a type assertion. Of 23 calls
   on which `cgocheck` panics it now reports 22, up from 5.
+- The reports, SARIF included, said version 0.2.1 in the 0.3.0 release.
 
 ## [0.3.0] - 2026-12-24
 

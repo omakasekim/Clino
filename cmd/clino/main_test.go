@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -109,5 +110,17 @@ func TestSarifPathsStartAtTheWorkingFolder(t *testing.T) {
 		if !json.Valid(data) || !bytes.Contains(data, []byte(`"uri": "pkg/a%20b%25.go"`)) {
 			t.Errorf("--dir %s: wrong uri in\n%s", target, data[max(0, len(data)-900):])
 		}
+	}
+}
+
+// The 0.3.0 release still called itself 0.2.1.
+func TestVersionMatchesChangelog(t *testing.T) {
+	data, err := os.ReadFile("../../CHANGELOG.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^## \[(\d[^\]]*)\]`).FindSubmatch(data)
+	if m == nil || string(m[1]) != Version {
+		t.Fatalf("version is %s, the newest CHANGELOG release is %q", Version, m)
 	}
 }
