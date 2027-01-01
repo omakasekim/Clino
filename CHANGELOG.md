@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - A package with a subdirectory was audited in pieces, because the subdirectory's files sort between its own. Types
   declared in the other piece were unknown, so `CLINO-002` findings went missing.
+- `CLINO-001` knew only `uintptr` variables. It now also reports stored addresses in struct fields, array, slice and map
+  elements, results of functions and methods, and named `uintptr` types, when the package declares them. On the Go 1.27
+  standard library it finds 256 of the 304 lines that `go vet -unsafeptr` reports on Linux, up from 75; most of the rest
+  come from functions of imported packages.
+- `CLINO-002` missed Go pointers in the memory behind a function result, a field (`&t.inner`), an array or slice element
+  reached through a field, a named slice type, `unsafe.SliceData(s)`, a range variable or a type assertion. Of 23 calls
+  on which `cgocheck` panics it now reports 22, up from 5.
 
 ## [0.3.0] - 2026-12-24
 

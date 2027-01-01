@@ -82,6 +82,8 @@ type funcScope struct {
 	declared            map[string]int      // how many variables of a name this function declared so far
 	funcVars            map[string]bool
 	intVars             map[string]bool
+	varTypes            map[string]ast.Expr
+	castPtrVars         map[string]bool // pointers made by a conversion; they may point to C memory
 }
 
 func newFuncScope(parent *funcScope, name string) *funcScope {
@@ -106,6 +108,8 @@ func newFuncScope(parent *funcScope, name string) *funcScope {
 		declared:            make(map[string]int),
 		funcVars:            make(map[string]bool),
 		intVars:             make(map[string]bool),
+		varTypes:            make(map[string]ast.Expr),
+		castPtrVars:         make(map[string]bool),
 	}
 }
 
@@ -308,10 +312,15 @@ type packageTypes struct {
 	// pointerFuncs holds the functions that return a typed pointer, so that a
 	// uintptr argument does not make their result an address in a uintptr.
 	pointerFuncs map[string]bool
+	funcs        map[string]*ast.FuncType // "name" or "Type.method"
+	vars         map[string]ast.Expr      // package variables declared with a type
+	// variants holds the types declared more than once, in files for different
+	// systems. Which one applies is not known.
+	variants map[string]bool
 }
 
 func newPackageTypes() *packageTypes {
-	return &packageTypes{structs: make(map[string]*ast.StructType), others: make(map[string]ast.Expr), pointerFuncs: make(map[string]bool)}
+	return &packageTypes{structs: make(map[string]*ast.StructType), others: make(map[string]ast.Expr), pointerFuncs: make(map[string]bool), funcs: make(map[string]*ast.FuncType), vars: make(map[string]ast.Expr), variants: make(map[string]bool)}
 }
 
 func (pt *packageTypes) add(file *ast.File) {
@@ -321,7 +330,23 @@ func (pt *packageTypes) add(file *ast.File) {
 				pt.pointerFuncs[fd.Name.Name] = true
 			}
 		}
+		if fd, ok := decl.(*ast.FuncDecl); ok {
+			name := fd.Name.Name
+			if fd.Recv != nil && len(fd.Recv.List) > 0 {
+				name = formatRecvType(fd.Recv.List[0].Type) + "." + name
+			}
+			pt.funcs[name] = fd.Type
+		}
 		gd, ok := decl.(*ast.GenDecl)
+		if ok && gd.Tok == token.VAR {
+			for _, spec := range gd.Specs {
+				if vs, ok := spec.(*ast.ValueSpec); ok && vs.Type != nil {
+					for _, n := range vs.Names {
+						pt.vars[n.Name] = vs.Type
+					}
+				}
+			}
+		}
 		if !ok || gd.Tok != token.TYPE {
 			continue
 		}
@@ -329,6 +354,9 @@ func (pt *packageTypes) add(file *ast.File) {
 			ts, ok := spec.(*ast.TypeSpec)
 			if !ok {
 				continue
+			}
+			if pt.structs[ts.Name.Name] != nil || pt.others[ts.Name.Name] != nil {
+				pt.variants[ts.Name.Name] = true
 			}
 			if st, ok := ts.Type.(*ast.StructType); ok {
 				pt.structs[ts.Name.Name] = st
@@ -613,6 +641,7 @@ func (fc *fileContext) recordVarType(s *funcScope, name string, typ ast.Expr, is
 	}
 	typ = unwrapParen(typ)
 	d, key := s.resolve(name)
+	d.varTypes[key] = typ
 	switch t := typ.(type) {
 	case *ast.Ident:
 		switch t.Name {
@@ -769,6 +798,8 @@ func (fc *fileContext) inspectStmt(s *funcScope, stmt ast.Stmt) {
 					s.bind(ident.Name, key)
 					if i == 0 {
 						s.intVars[key] = true // an index or count; map keys that hold addresses are not tracked
+					} else if t := fc.typeOf(s, &ast.IndexExpr{X: st.X}); t != nil {
+						s.varTypes[key] = t
 					}
 				}
 			}
@@ -869,6 +900,7 @@ func (fc *fileContext) inspectGenDecl(s *funcScope, gd *ast.GenDecl, isPkgLevel 
 				if rhs != nil {
 					fc.markStoredEscapes(s, rhs)
 					fc.recordVarInit(s, s, keys[i], ident.Name, rhs, ident.Pos())
+					fc.recordInferredType(s, s, keys[i], rhs, resultIndex(i, len(vs.Values)), true)
 				}
 			}
 			for i, ident := range vs.Names {
@@ -954,11 +986,20 @@ func (fc *fileContext) inspectAssignStmt(s *funcScope, stmt *ast.AssignStmt) {
 
 		if rhs != nil {
 			fc.recordVarInit(s, d, key, ident.Name, rhs, ident.Pos())
+			fc.recordInferredType(s, d, key, rhs, resultIndex(i, len(stmt.Rhs)), stmt.Tok == token.DEFINE)
 		}
 	}
 	for _, b := range fresh {
 		s.bind(b.name, b.key)
 	}
+}
+
+// resultIndex returns which result of its right-hand side variable i gets.
+func resultIndex(i, values int) int {
+	if values == 1 {
+		return i
+	}
+	return 0
 }
 
 // markStoredEscapes marks pinners and handles that rhs copies into another
@@ -1452,6 +1493,17 @@ func (fc *fileContext) checkUnsafePointerCall(s *funcScope, call *ast.CallExpr) 
 		}
 	}
 
+	// Check CLINO-001: a uintptr field, element or function result.
+	if !hasInlinePtrConversion && fc.isUintptrType(fc.typeOf(s, arg)) {
+		fc.emit(
+			call.Pos(),
+			RuleIllegalUintptrCast,
+			s.funcName,
+			"illegal unsafe.Pointer conversion from a stored or returned uintptr value; pointer-to-uintptr conversions cannot span statements or function boundaries",
+		)
+		return
+	}
+
 	// Check CLINO-007: pointer subtraction or combining two pointer addresses inside unsafe.Pointer(...).
 	if bin, ok := arg.(*ast.BinaryExpr); ok {
 		if fc.countPointerUintptrCalls(s, arg) >= 2 {
@@ -1711,7 +1763,7 @@ func (fc *fileContext) cgoInternalPointerRisk(s *funcScope, arg ast.Expr) (strin
 		}
 	}
 
-	return "", false
+	return fc.pointeeWithGoPointers(s, inner)
 }
 
 func (fc *fileContext) compositeLitHasGoPointers(s *funcScope, comp *ast.CompositeLit) bool {
